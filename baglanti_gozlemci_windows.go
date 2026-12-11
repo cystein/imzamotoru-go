@@ -128,6 +128,7 @@ type wArayuz struct {
 	IPv4     []string
 	AgGecidi string
 	Tunnel   uint32
+	GUID     string // "{…}" — Wi-Fi bilgisi için (WlanQueryInterface)
 }
 
 func (a wArayuz) up() bool { return a.Oper == windows.IfOperStatusUp }
@@ -186,7 +187,8 @@ func arayuzleriOku() (map[uint32]wArayuz, error) {
 			continue
 		}
 		w := wArayuz{No: a.IfIndex, Ad: utf16Dize(a.FriendlyName), Aciklama: utf16Dize(a.Description), IfType: a.IfType,
-			Oper: a.OperStatus, HizBps: a.TransmitLinkSpeed, Tunnel: a.TunnelType}
+			Oper: a.OperStatus, HizBps: a.TransmitLinkSpeed, Tunnel: a.TunnelType,
+			GUID: windows.BytePtrToString(a.AdapterName)}
 		for u := a.FirstUnicastAddress; u != nil; u = u.Next {
 			if ip := u.Address.IP(); ip != nil && ip.To4() != nil {
 				w.IPv4 = append(w.IPv4, fmt.Sprintf("%s/%d", ip.To4(), u.OnLinkPrefixLength))
@@ -394,6 +396,66 @@ type winGozlemci struct {
 	upnp   *upnpIGD
 	testNo uint32 // test arayüzü
 	gw     string
+	// v2.2.0: ön kontrolde sınıflanan diğer bağlantılar (arayüz no → "internet" | "yerel_ag") ve
+	// izleme sırasında ağ geçidi seyrek yoklanacak yerel_ag bağlantıları.
+	sinif   map[uint32]string
+	yerelAg []wYerelAg
+	yy      yoklayici
+}
+
+type wYerelAg struct {
+	no uint32
+	gw net.IP
+}
+
+// ikinciYokla (v2.2.0): test arayüzü dışındaki bir fiziksel bağlantının ağ geçidini ön kontrolle aynı
+// yöntemle (ARP + TCP, aynı sayıda) yoklar ve o bağlantının IP'sine bağlı soketle hedefe ulaşmayı dener.
+func (g *winGozlemci) ikinciYokla(ctx context.Context, p btParametreler, a wArayuz, vyVar bool) (y btIkinciYoklama) {
+	gw := net.ParseIP(a.AgGecidi).To4()
+	if gw != nil && gw.IsUnspecified() {
+		gw = nil
+	}
+	y = btIkinciYoklama{AgGecidiVar: gw != nil || vyVar, Baglanti: "denenmedi"}
+	// Bağlı soket ve tek TCP turu ARP döngüsüyle eşzamanlı (ön kontrol süresi uzamasın).
+	soketC := make(chan string, 1)
+	go func() {
+		ipler := apipasiz(a.IPv4)
+		if len(ipler) == 0 {
+			soketC <- "denenmedi"
+			return
+		}
+		kaynak := net.ParseIP(strings.SplitN(ipler[0], "/", 2)[0]).To4()
+		soketC <- bagliSoketDene(ctx, kaynak, int(a.No), a.Ad, g.hedef, 2*time.Second)
+	}()
+	defer func() { y.Baglanti = <-soketC }()
+	if gw == nil {
+		return
+	}
+	var yk yoklayici
+	tcpC := make(chan bool, 1)
+	go func() {
+		canli := false
+		for _, s := range yk.tcpTuru(gw, p) {
+			canli = canli || s == "acik" || s == "reddedildi"
+		}
+		tcpC <- canli
+	}()
+	defer func() { y.TCPCanli = <-tcpC }()
+	for i := 0; i < p.OnKontrolYoklamaSayisi; i++ {
+		ar := yk.arp(a.No, gw, time.Duration(p.YoklamaZamanAsimiMs)*time.Millisecond)
+		if arpDenemesiMi(ar.sonuc) {
+			y.ARPDeneme++
+		}
+		if ar.sonuc == "cevap" {
+			y.ARPCevap++
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Duration(p.YoklamaAraligiMs) * time.Millisecond):
+		}
+	}
+	return
 }
 
 func (g *winGozlemci) OnKontrol(ctx context.Context, p btParametreler, hedefStr string) (btOnKontrol, error) {
@@ -491,6 +553,12 @@ func (g *winGozlemci) OnKontrol(ctx context.Context, p btParametreler, hedefStr 
 	// VPN/sanal/köprü bağlantıları sayıma girmez, diger_arayuzler'de ayrıca raporlanır.
 	aktifler, digerler := []any{}, []any{}
 	var vpnler []string
+	type ikinciIs struct {
+		a     wArayuz
+		kayit map[string]any
+		vy    bool
+	}
+	var ikinciler []ikinciIs
 	for _, a := range arayuzler {
 		ipler := apipasiz(a.IPv4)
 		if !(a.up() || (a.Medya == 1 && len(ipler) > 0)) {
@@ -501,6 +569,9 @@ func (g *winGozlemci) OnKontrol(ctx context.Context, p btParametreler, hedefStr 
 			"ag_gecidi": a.AgGecidi, "varsayilan_yol": vyVar, "metrik": met, "oper": a.Oper, "medya": a.Medya}
 		if fizikselTur(a.tur()) && len(ipler) > 0 {
 			aktifler = append(aktifler, kayit)
+			if !taVar || a.No != ta.No {
+				ikinciler = append(ikinciler, ikinciIs{a, kayit, vyVar})
+			}
 			continue
 		}
 		if a.vpnMi() && a.up() {
@@ -508,9 +579,51 @@ func (g *winGozlemci) OnKontrol(ctx context.Context, p btParametreler, hedefStr 
 		}
 		digerler = append(digerler, kayit)
 	}
-	if len(aktifler) > 1 {
-		engel("COKLU_AKTIF_ARAYUZ")
-	}
+	// v2.2.0: diğer fiziksel bağlantılar test arayüzünün yoklamalarıyla eşzamanlı sınıflanır; sayım ve
+	// COKLU_AKTIF_ARAYUZ kararı ortak koddadır (onKontrolDegerlendir).
+	g.sinif = map[uint32]string{}
+	g.yerelAg = nil
+	ikinciBitti := make(chan struct{})
+	go func() {
+		defer close(ikinciBitti)
+		if len(ikinciler) == 0 || !taVar {
+			return
+		}
+		kontrolC := make(chan string, 1)
+		go func() {
+			if ip := apipasiz(ta.IPv4); len(ip) > 0 {
+				kontrolC <- bagliSoketDene(ctx, net.ParseIP(strings.SplitN(ip[0], "/", 2)[0]).To4(), int(ta.No), ta.Ad, g.hedef, 2*time.Second)
+				return
+			}
+			kontrolC <- "denenmedi"
+		}()
+		var kontrolOnce sync.Once
+		kontrol := ""
+		kontrolBekle := func() string {
+			kontrolOnce.Do(func() { kontrol = <-kontrolC })
+			return kontrol
+		}
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		for _, is := range ikinciler {
+			wg.Add(1)
+			go func(is ikinciIs) {
+				defer wg.Done()
+				y := g.ikinciYokla(ctx, p, is.a, is.vy)
+				y.Kontrol = kontrolBekle()
+				s := ikinciArayuzSinifi(y)
+				mu.Lock()
+				defer mu.Unlock()
+				is.kayit["yoklama"], is.kayit["sinif"] = y.harita(), s
+				g.sinif[is.a.No] = s
+				if gw := net.ParseIP(is.a.AgGecidi).To4(); s == "yerel_ag" && gw != nil && !gw.IsUnspecified() {
+					g.yerelAg = append(g.yerelAg, wYerelAg{is.a.No, gw})
+				}
+			}(is)
+		}
+		wg.Wait()
+	}()
+	defer func() { <-ikinciBitti }()
 	o.Bilgi["fiziksel_arayuz_sayisi"] = len(aktifler)
 	o.Bilgi["diger_arayuzler"] = digerler
 	if vpnler == nil {
@@ -520,6 +633,11 @@ func (g *winGozlemci) OnKontrol(ctx context.Context, p btParametreler, hedefStr 
 		engel("VPN_ARAYUZU_VAR")
 	}
 	o.Bilgi["aktif_arayuzler"] = aktifler
+	if taVar && ta.tur() == "wifi" {
+		o.Bilgi["wifi"] = wifiBilgisi(ta.GUID)
+	} else {
+		o.Bilgi["wifi"] = map[string]any{"durum": "wifi_degil"}
+	}
 	o.Bilgi["vpn"] = map[string]any{"var": len(vpnler) > 0, "varsayilan_yol_vpn": taVar && ta.vpnMi(), "arayuzler": vpnler}
 
 	// Hotspot ipuçları
@@ -670,6 +788,13 @@ func (g *winGozlemci) Izle(ctx context.Context, p btParametreler, cikis chan<- b
 		upnpC = upnpT.C
 	}
 	sonuclar := make(chan btGozlem, 8)
+	// v2.2.0: yerel_ag bağlantılarının ağ geçidi 30 sn'de bir yoklanır; cevap verirse motor olay yazar.
+	var yerelC <-chan time.Time
+	if len(g.yerelAg) > 0 {
+		yerelT := time.NewTicker(30 * time.Second)
+		defer yerelT.Stop()
+		yerelC = yerelT.C
+	}
 
 	farklariBildir := func() bool {
 		simdi, err := arayuzleriOku()
@@ -746,7 +871,7 @@ func (g *winGozlemci) Izle(ctx context.Context, p btParametreler, cikis chan<- b
 			if !yolla(btGozlem{Tur: "yol", Veri: map[string]any{
 				"onceki":            map[string]any{"arayuz_no": oncekiYol.Arayuz, "tur": simdi[oncekiYol.Arayuz].tur(), "ag_gecidi": oncekiYol.AgGecidi},
 				"yeni":              map[string]any{"arayuz_no": y.Arayuz, "tur": simdi[y.Arayuz].tur(), "ag_gecidi": y.AgGecidi},
-				"ag_gecidi_degisti": y.AgGecidi != oncekiYol.AgGecidi}}) {
+				"ag_gecidi_degisti": y.AgGecidi != oncekiYol.AgGecidi, "yeni_sinif": g.sinif[y.Arayuz]}}) {
 				return false
 			}
 			oncekiYol = y
@@ -801,6 +926,19 @@ func (g *winGozlemci) Izle(ctx context.Context, p btParametreler, cikis chan<- b
 				case <-ctx.Done():
 				}
 			}()
+		case <-yerelC:
+			for _, ya := range g.yerelAg {
+				go func(ya wYerelAg) {
+					a := g.yy.arp(ya.no, ya.gw, time.Second)
+					if a.sonuc != "cevap" {
+						return
+					}
+					select {
+					case sonuclar <- btGozlem{Tur: "yerel_ag", Veri: map[string]any{"arayuz_no": ya.no, "ag_gecidi": ya.gw.String(), "arp": a.sonuc, "oui": a.oui}}:
+					case <-ctx.Done():
+					}
+				}(ya)
+			}
 		case <-upnpC:
 			uc, iptal := context.WithTimeout(ctx, 2*time.Second)
 			v, err := g.upnp.oku(uc)

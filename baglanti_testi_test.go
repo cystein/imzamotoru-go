@@ -87,6 +87,12 @@ var beklentiler = map[string]senaryoBeklentisi{
 	"rapor_kuyrukta":        {olaylar: []string{"kart_dustu"}, acilma: 1000, raporTuru: "nihai"},
 	"upnp_sifirlandi":       {olaylar: []string{"upnp_uptime_sifirlandi"}, olmamali: []string{"upnp_dis_ip_degisti"}, acilma: 40000, raporTuru: "nihai"},
 	"upnp_dis_ip_degisti":   {olaylar: []string{"upnp_uptime_sifirlandi", "upnp_dis_ip_degisti"}, acilma: 40000, raporTuru: "nihai"},
+	// v2.2.0 kabul senaryoları (izleme kısmı d2 gibi; ön kontrol kararları TestKabulS1S6'da)
+	"s1_lan_kablo_wifi_modem": {olaylar: []string{"kart_dustu", "kart_geldi", "ag_gecidi_geri"}, engel: "IKINCI_ARAYUZ_YEREL_AG", acilma: 1000, raporTuru: "nihai"},
+	"s2_superboxgo":           {olaylar: []string{"kart_dustu", "kart_geldi", "ag_gecidi_geri"}, engel: "TASINABILIR_MODEM", acilma: 1000, raporTuru: "nihai"},
+	"s4_iki_internet_hatti":   {olaylar: []string{"kart_dustu", "kart_geldi", "ag_gecidi_geri"}, engel: "COKLU_AKTIF_ARAYUZ", acilma: 1000, raporTuru: "nihai"},
+	"s5_telefon_ssid":         {olaylar: []string{"kart_dustu", "kart_geldi", "ag_gecidi_geri"}, engel: "TELEFON_SSID", acilma: 1000, raporTuru: "nihai"},
+	"s6_ev_superbox_kablo":    {olaylar: []string{"kart_dustu", "kart_geldi", "ag_gecidi_geri"}, olmamali: []string{"test_baslamadi"}, acilma: 1000, raporTuru: "nihai"},
 }
 
 func TestSimulatorSenaryolari(t *testing.T) {
@@ -369,33 +375,179 @@ func TestSahaOruntusu(t *testing.T) {
 }
 
 func TestOnKontrolTamamla(t *testing.T) {
-	// Wi-Fi'ye bağlı, eczacı "ethernet" seçmiş; Ethernet de takılı (çift bağlantı).
-	o := btOnKontrol{Engeller: []string{"COKLU_AKTIF_ARAYUZ"}, Bilgi: map[string]any{
-		"test_arayuzu":     map[string]any{"tur": "wifi"},
+	// Wi-Fi'ye bağlı, eczacı "Modem (kablo ile)" seçmiş; Ethernet de internete çıkıyor (çift bağlantı).
+	o := btOnKontrol{Engeller: []string{}, Bilgi: map[string]any{
+		"test_arayuzu":     map[string]any{"no": 18, "tur": "wifi"},
 		"hotspot_ipuclari": []string{},
 		"aktif_arayuzler": []any{
-			map[string]any{"tur": "ethernet", "aciklama": "Realtek PCIe GbE"},
-			map[string]any{"tur": "wifi", "aciklama": "Intel Wi-Fi 6 AX201"},
+			map[string]any{"no": 12, "ad": "Ethernet", "tur": "ethernet", "aciklama": "Realtek PCIe GbE", "ag_gecidi": "192.168.1.1"},
+			map[string]any{"no": 18, "ad": "Wi-Fi", "tur": "wifi", "aciklama": "Intel Wi-Fi 6 AX201", "ag_gecidi": "192.168.1.1"},
 		}}}
-	onKontrolTamamla(&o, "ethernet")
+	onKontrolDegerlendir(&o, btParametreleriUygula(nil))
+	onKontrolTamamla(&o, "ethernet", "")
 	m := o.Bilgi["engel_mesajlari"].(map[string]string)
-	if o.Bilgi["bulunan_arayuz"] != "wifi" || !strings.Contains(strings.Join(o.Engeller, ","), "ARAYUZ_UYUSMAZ") {
+	if o.Bilgi["bulunan_arayuz"] != "wifi" || !varMi(o.Engeller, "ARAYUZ_UYUSMAZ") || !varMi(o.Engeller, "COKLU_AKTIF_ARAYUZ") {
 		t.Fatalf("%v %v", o.Bilgi["bulunan_arayuz"], o.Engeller)
 	}
-	if !strings.Contains(m["COKLU_AKTIF_ARAYUZ"], "Realtek PCIe GbE") || !strings.Contains(m["COKLU_AKTIF_ARAYUZ"], "Intel Wi-Fi 6 AX201") {
-		t.Fatalf("çift bağlantı mesajı adları içermeli: %q", m["COKLU_AKTIF_ARAYUZ"])
+	c := m["COKLU_AKTIF_ARAYUZ"]
+	if !strings.Contains(c, "Wi-Fi (192.168.1.1)") || !strings.Contains(c, "Ethernet (192.168.1.1)") || !strings.Contains(c, "İnternetiniz Wi-Fi'den geliyor") ||
+		!strings.Contains(c, "Ethernet bağlantısını kapatın") || !strings.Contains(c, "Test bitince yeniden açın") || strings.Contains(c, "netsh") {
+		t.Fatalf("çift bağlantı mesajı: %q", c)
 	}
-	if !strings.HasPrefix(m["ARAYUZ_UYUSMAZ"], "Ethernet (kablo) seçtiniz ama bilgisayarınız Wi-Fi ile bağlı") {
+	if m["ARAYUZ_UYUSMAZ"] != "'Modem (kablo ile)' seçtiniz, ama bilgisayarınız internete Wi-Fi ile bağlı. Seçiminizi 'Modem (Wi-Fi ile)' olarak değiştirin." {
 		t.Fatalf("%q", m["ARAYUZ_UYUSMAZ"])
 	}
-	// Hotspot: bilinen ağ geçidi ipucu varsa bulunan "hotspot"; seçim hotspot ise uyuşmazlık yok.
-	h := btOnKontrol{Engeller: []string{"HOTSPOT_IPUCU"}, Bilgi: map[string]any{
-		"test_arayuzu": map[string]any{"tur": "wifi"}, "hotspot_ipuclari": []any{"AG_GECIDI_BILINEN_HOTSPOT_ADRESI"}}}
-	onKontrolTamamla(&h, "hotspot")
-	if h.Bilgi["bulunan_arayuz"] != "hotspot" || strings.Contains(strings.Join(h.Engeller, ","), "ARAYUZ_UYUSMAZ") {
-		t.Fatalf("%v %v", h.Bilgi["bulunan_arayuz"], h.Engeller)
+	// Sayfa kendi seçenek adını gönderirse o kullanılır (tırnak/kontrol karakteri ayıklanır).
+	o2 := btOnKontrol{Engeller: []string{}, Bilgi: map[string]any{"test_arayuzu": map[string]any{"tur": "wifi"}}}
+	onKontrolTamamla(&o2, "ethernet", "Modem \"kablolu\"\n")
+	if !strings.HasPrefix(o2.Bilgi["engel_mesajlari"].(map[string]string)["ARAYUZ_UYUSMAZ"], "'Modem kablolu' seçtiniz") {
+		t.Fatalf("%q", o2.Bilgi["engel_mesajlari"])
 	}
-	t.Logf("mesajlar: %v", m)
+	// Hotspot: bilinen ağ geçidi ipucu varsa bulunan "hotspot"; seçim hotspot ise uyuşmazlık yok.
+	h := btOnKontrol{Engeller: []string{}, Bilgi: map[string]any{
+		"test_arayuzu": map[string]any{"tur": "wifi"}, "hotspot_ipuclari": []any{"AG_GECIDI_BILINEN_HOTSPOT_ADRESI"}}}
+	onKontrolDegerlendir(&h, btParametreleriUygula(nil))
+	onKontrolTamamla(&h, "hotspot", "")
+	if h.Bilgi["bulunan_arayuz"] != "hotspot" || varMi(h.Engeller, "ARAYUZ_UYUSMAZ") || h.Bilgi["bulunan_arayuz_kaniti"] != "guclu" {
+		t.Fatalf("%v %v", h.Bilgi, h.Engeller)
+	}
+}
+
+// Sunucunun 2026-12 durduran engel listesi (Kolitakip statik_ip_ag_ortak.php).
+var sunucuDurduranlar = []string{"VARSAYILAN_YOL_YOK", "AG_GECIDI_YOK", "AG_GECIDI_ERISILEMEZ", "VPN_VARSAYILAN_YOLDA", "VPN_ARAYUZU_VAR",
+	"COKLU_AKTIF_ARAYUZ", "SANAL_ARAYUZ", "IPV4_YOK", "ARAYUZ_UYUSMAZ"}
+
+func kabulCalistir(t *testing.T, senaryo, beklenen string) (btOnKontrol, []string, map[string]string) {
+	t.Helper()
+	o := simSenaryolar[senaryo].onKontrol()
+	onKontrolDegerlendir(&o, btParametreleriUygula(nil))
+	onKontrolTamamla(&o, beklenen, "")
+	d := durduranEngeller(o, sunucuDurduranlar)
+	return o, d, o.Bilgi["engel_mesajlari"].(map[string]string)
+}
+
+// v2.2.0 kabul ölçütleri (saha vakası 2026-12-11).
+func TestKabulS1S6(t *testing.T) {
+	// S1: Ethernet eczane içi ağ + Wi-Fi gerçek modem → engel yok, bilgi ipucu.
+	o, d, m := kabulCalistir(t, "s1_lan_kablo_wifi_modem", "wifi")
+	if len(d) != 0 || !varMi(o.Engeller, "IKINCI_ARAYUZ_YEREL_AG") || varMi(o.Engeller, "HOTSPOT_IPUCU") || o.Bilgi["internete_cikan_arayuz_sayisi"] != 1 {
+		t.Fatalf("S1: durduran=%v engeller=%v", d, o.Engeller)
+	}
+	if !strings.Contains(m["IKINCI_ARAYUZ_YEREL_AG"], "Ethernet (192.168.0.1)") || !strings.Contains(m["IKINCI_ARAYUZ_YEREL_AG"], "kapatmanız gerekmez") {
+		t.Fatalf("S1 mesaj: %q", m["IKINCI_ARAYUZ_YEREL_AG"])
+	}
+	// S2: aynı + SuperBoxGo, eczacı "Modem (Wi-Fi ile)" seçti → durur, taşınabilir modem mesajı.
+	o, d, m = kabulCalistir(t, "s2_superboxgo", "wifi")
+	if !varMi(d, "ARAYUZ_UYUSMAZ") || varMi(d, "COKLU_AKTIF_ARAYUZ") || !varMi(o.Engeller, "TASINABILIR_MODEM") || o.Bilgi["bulunan_arayuz"] != "hotspot" {
+		t.Fatalf("S2: durduran=%v engeller=%v", d, o.Engeller)
+	}
+	u := m["ARAYUZ_UYUSMAZ"]
+	if !strings.HasPrefix(u, "'Modem (Wi-Fi ile)' seçtiniz") || !strings.Contains(u, "taşınabilir bir mobil modeme (SuperBoxGo_4993)") ||
+		!strings.Contains(u, "'Cep telefonu' seçeneğini seçin") || !strings.Contains(u, "güç düğmesinden") {
+		t.Fatalf("S2 mesaj: %q", u)
+	}
+	if _, var_ := m["HOTSPOT_IPUCU"]; var_ {
+		t.Fatalf("S2: uyuşmazlık varken hotspot mesajı tekrar edilmemeli: %v", m)
+	}
+	// S3: aynısı, "Cep telefonu" seçildi → test başlar; güç düğmesi uyarısı bilgi olarak.
+	o, d, m = kabulCalistir(t, "s2_superboxgo", "hotspot")
+	if len(d) != 0 || !strings.Contains(m["HOTSPOT_IPUCU"], "güç düğmesinden") {
+		t.Fatalf("S3: durduran=%v mesajlar=%v", d, m)
+	}
+	// S4: iki internet hattı → COKLU_AKTIF_ARAYUZ aynen durdurur (gerileme yok).
+	o, d, m = kabulCalistir(t, "s4_iki_internet_hatti", "ethernet")
+	if !varMi(d, "COKLU_AKTIF_ARAYUZ") || varMi(o.Engeller, "IKINCI_ARAYUZ_YEREL_AG") {
+		t.Fatalf("S4: durduran=%v engeller=%v", d, o.Engeller)
+	}
+	if !strings.Contains(m["COKLU_AKTIF_ARAYUZ"], "İnternetiniz Ethernet kablosundan geliyor") || !strings.Contains(m["COKLU_AKTIF_ARAYUZ"], "Wi-Fi'yi kapatabilir") {
+		t.Fatalf("S4 mesaj: %q", m["COKLU_AKTIF_ARAYUZ"])
+	}
+	// S5: telefon paylaşımı SSID'i, "Modem (Wi-Fi ile)" seçimi → telefon mesajı.
+	o, d, m = kabulCalistir(t, "s5_telefon_ssid", "wifi")
+	if !varMi(d, "ARAYUZ_UYUSMAZ") || !varMi(o.Engeller, "TELEFON_SSID") || varMi(o.Engeller, "TASINABILIR_MODEM") ||
+		!strings.Contains(m["ARAYUZ_UYUSMAZ"], "cep telefonunun internet paylaşımına (Redmi Note 12)") {
+		t.Fatalf("S5: %v %v", o.Engeller, m)
+	}
+	// S6: ev tipi sabit Superbox, Ethernet → sorunsuz.
+	o, d, _ = kabulCalistir(t, "s6_ev_superbox_kablo", "ethernet")
+	if len(d) != 0 || varMi(o.Engeller, "HOTSPOT_IPUCU") || o.Bilgi["bulunan_arayuz_kaniti"] != "yok" {
+		t.Fatalf("S6: durduran=%v engeller=%v", d, o.Engeller)
+	}
+}
+
+func TestIkinciArayuzSinifiGuvenlik(t *testing.T) {
+	y := yoklamaYerelAg
+	if ikinciArayuzSinifi(y) != "yerel_ag" {
+		t.Fatal("temel yerel ağ")
+	}
+	if ikinciArayuzSinifi(btIkinciYoklama{AgGecidiVar: false}) != "yerel_ag" {
+		t.Fatal("ağ geçidi yoksa yerel")
+	}
+	degistir := []func(*btIkinciYoklama){
+		func(y *btIkinciYoklama) { y.ARPCevap = 1 },           // ağ geçidi bir kez bile cevap verdi
+		func(y *btIkinciYoklama) { y.TCPCanli = true },        // TCP'de canlı
+		func(y *btIkinciYoklama) { y.Baglanti = "ulasti" },    // o bağlantıdan internete çıkılabiliyor
+		func(y *btIkinciYoklama) { y.Baglanti = "denenmedi" }, // bağlı soket denenemedi
+		func(y *btIkinciYoklama) { y.Kontrol = "ulasamadi" },  // yöntem test arayüzünde de çalışmadı
+		func(y *btIkinciYoklama) { y.Kontrol = "denenmedi" },
+		func(y *btIkinciYoklama) { y.ARPDeneme = 0 }, // ARP hiç denenemedi (yetki yok vb.)
+	}
+	for i, f := range degistir {
+		k := yoklamaYerelAg
+		f(&k)
+		if ikinciArayuzSinifi(k) != "internet" {
+			t.Fatalf("%d. belirsizlikte engel kalmalı: %+v", i, k)
+		}
+	}
+}
+
+func TestSSIDSinifi(t *testing.T) {
+	p := btParametreleriUygula(nil)
+	for ssid, bek := range map[string]string{"SuperBoxGo_4993": "tasinabilir_modem", "Galaxy A52 5G": "telefon", "Ahmet'in iPhone'u": "telefon",
+		"TURKCELL-4G-AB12": "tasinabilir_modem", "Vodafone MiFi": "tasinabilir_modem", "Ayşe": "", "": "", "REDMI note": "telefon"} {
+		if g := ssidSinifi(ssid, p); g != bek {
+			t.Fatalf("%q: %q, beklenen %q", ssid, g, bek)
+		}
+	}
+	// Sunucu listeleri değiştirebilir.
+	p = btParametreleriUygula([]byte(`{"tasinabilir_modem_ssid_kaliplari":["CepNet"],"telefon_ssid_kaliplari":[]}`))
+	if ssidSinifi("cepnet_12", p) != "tasinabilir_modem" || ssidSinifi("SuperBoxGo_1", p) != "" || ssidSinifi("iPhone", p) != "" {
+		t.Fatal("sunucu kalıpları uygulanmadı")
+	}
+	// Rastgele MAC yokken SSID kalıbı ipucu üretmez (ev tipi "TurkTelekom_…").
+	o := btOnKontrol{Engeller: []string{}, Bilgi: map[string]any{"test_arayuzu": map[string]any{"tur": "wifi"},
+		"ag_gecidi": map[string]any{"yerel_yonetimli_mac": false}, "wifi": map[string]any{"ssid": "TurkTelekom_T1"}}}
+	onKontrolDegerlendir(&o, btParametreleriUygula(nil))
+	if len(o.Engeller) != 0 {
+		t.Fatalf("%v", o.Engeller)
+	}
+	// Rastgele MAC + bilinmeyen SSID → zayıf kanıt, genel mesaj (yine 'Cep telefonu'na yönlendirir).
+	o = btOnKontrol{Engeller: []string{}, Bilgi: map[string]any{"test_arayuzu": map[string]any{"tur": "wifi"},
+		"ag_gecidi": map[string]any{"yerel_yonetimli_mac": true}, "wifi": map[string]any{"durum": "izin_yok", "ssid": ""}}}
+	onKontrolDegerlendir(&o, btParametreleriUygula(nil))
+	onKontrolTamamla(&o, "wifi", "")
+	if o.Bilgi["bulunan_arayuz_kaniti"] != "zayif" || !strings.Contains(o.Bilgi["engel_mesajlari"].(map[string]string)["ARAYUZ_UYUSMAZ"], "cep telefonuna ya da taşınabilir (pilli) bir mobil modeme") {
+		t.Fatalf("%v", o.Bilgi)
+	}
+}
+
+func TestTekrarMesaji(t *testing.T) {
+	y := &btYonetici{}
+	o, d, _ := kabulCalistir(t, "s2_superboxgo", "wifi")
+	tekrarUygula(&o, d, y.tekrarSay(d, "wifi"))
+	if strings.HasPrefix(o.Bilgi["engel_mesajlari"].(map[string]string)["ARAYUZ_UYUSMAZ"], "Önceki denemeden") {
+		t.Fatal("ilk denemede önek olmamalı")
+	}
+	o, d, _ = kabulCalistir(t, "s2_superboxgo", "wifi")
+	tekrarUygula(&o, d, y.tekrarSay(d, "wifi"))
+	if o.Bilgi["ayni_engel_tekrari"] != 2 || !strings.HasPrefix(o.Bilgi["engel_mesajlari"].(map[string]string)["ARAYUZ_UYUSMAZ"], "Önceki denemeden") {
+		t.Fatalf("%v", o.Bilgi["engel_mesajlari"])
+	}
+	// Seçim değişince sayaç baştan.
+	o, d, _ = kabulCalistir(t, "s2_superboxgo", "hotspot")
+	if n := y.tekrarSay(d, "hotspot"); n != 0 {
+		t.Fatalf("durduran yokken 0 olmalı: %d", n)
+	}
 }
 
 type kayitIstemci struct {
@@ -453,7 +605,7 @@ func TestDurduranEngelVeOnKontrolIste(t *testing.T) {
 	// 2) durduran engelle test: izleme başlamamalı, rapor "baslamadi"
 	btYon.mesajIsle(c, []byte(`{"modul":"baglanti_testi","protokol":1,"tip":"test_basla","test_id":"t_durdur_01","nonce":"nonce-durdur-0123456789","olcum_hedefi":"203.0.113.10","beklenen_baglanti":"modem","beklenen_arayuz":"ethernet","rapor_hedefi":"canli","parametreler":{"durduran_engeller":["COKLU_AKTIF_ARAYUZ"]}}`))
 	ok := c.bekle(t, "on_kontrol", "izleme_basladi", "false")
-	if !strings.Contains(fmt.Sprint(ok["engel_mesajlari"]), "aynı anda") {
+	if !strings.Contains(fmt.Sprint(ok["engel_mesajlari"]), "iki ağa birden bağlı") {
 		t.Fatalf("mesaj yok: %v", ok["engel_mesajlari"])
 	}
 	c.bekle(t, "rapor_durumu", "durum", "gonderildi")

@@ -108,6 +108,9 @@ istemezse sayfa `test_iptal` gönderir. Aynı anda ikinci `test_basla` → `TEST
 | `son_izleme_suresi_ms` | 60000 | 0–600000 | `test_bitir` sonrası izleme penceresi |
 | `rapor_yeniden_deneme_suresi_ms` | 900000 | 600000–86400000 | rapor POST'u bu süre boyunca yeniden denenir |
 | `bosluk_esigi_ms` | 3 × aralık | — | yoklama zaman çizelgesinde bu kadar boşluk → `yoklama_boslugu` olayı (bilgi amaçlı; karar sunucuda) |
+| `durduran_engeller` | [] | ≤50 kod | (2.1.0) bunlardan biri ön kontrolde varsa izleme başlamaz (§4.5) |
+| `telefon_ssid_kaliplari` | (§4.6) | ≤100, ≤40 karakter | (2.2.0) rastgele ağ geçidi MAC'inde SSID telefon kalıpları |
+| `tasinabilir_modem_ssid_kaliplari` | (§4.6) | ≤100, ≤40 karakter | (2.2.0) rastgele ağ geçidi MAC'inde SSID taşınabilir mobil modem kalıpları |
 
 ### 4.2 Ön kontrol içeriği
 
@@ -151,7 +154,10 @@ Exe bunları yalnız **raporlar**; teste devam kararı sunucunundur.
 | `ARP_DESTEKLENMIYOR` | test arayüzü ARP kullanmıyor (WWAN/PPP/tünel); yalnız TCP yoklaması raporlanır |
 | `VPN_VARSAYILAN_YOLDA` | varsayılan yol bir VPN/TAP/tünel arayüzünden geçiyor |
 | `VPN_ARAYUZU_VAR` | yukarıda bir VPN/TAP/tünel arayüzü var (yol üzerinde olmasa da) |
-| `COKLU_AKTIF_ARAYUZ` | (2.1.0) IPv4 almış birden fazla fiziksel bağlantı var (ör. Wi-Fi + kablo), varsayılan yolda olmasa da |
+| `COKLU_AKTIF_ARAYUZ` | (2.1.0) IPv4 almış birden fazla fiziksel bağlantı var (ör. Wi-Fi + kablo), varsayılan yolda olmasa da. (2.2.0) İnternete çıkmayan `yerel_ag` bağlantıları sayılmaz (§4.6) |
+| `IKINCI_ARAYUZ_YEREL_AG` | (2.2.0, bilgi) test arayüzü dışında internete çıkmayan bir bağlantı var (ör. eczane içi ağ kablosu) — durduran listeye KONMAMALI |
+| `TASINABILIR_MODEM` | (2.2.0, bilgi) rastgele ağ geçidi MAC'i + SSID taşınabilir mobil modem kalıbına uyuyor (SuperBoxGo vb.) |
+| `TELEFON_SSID` | (2.2.0, bilgi) rastgele ağ geçidi MAC'i + SSID telefon kalıbına uyuyor (iPhone, Galaxy, Redmi…) |
 | `SANAL_ARAYUZ` | test arayüzü sanal (Hyper-V, VirtualBox vb.) |
 | `HOTSPOT_IPUCU` | `hotspot_ipuclari` boş değil (beklenen_baglanti ile çelişip çelişmediğine sunucu bakar) |
 | `IPV4_YOK` | test arayüzünde IPv4 yok |
@@ -185,6 +191,59 @@ Exe bunları yalnız **raporlar**; teste devam kararı sunucunundur.
   test_id/nonce gerekmez, rapor gönderilmez; test ya da başka ön kontrol sürerken `TEST_ZATEN_CALISIYOR`.
 - `yol_degisti.veri`: `onceki`/`yeni` = `{arayuz_no, tur, ag_gecidi}` (Linux'ta ayrıca `arayuz` adı) +
   `ag_gecidi_degisti` (bool). `arayuz_degisti.veri`'ye `ag_gecidi` ve `fiziksel` eklendi.
+
+### 4.6 Eczane içi ağ bağlantısı, taşınabilir mobil modem, mesajlar (v2.2.0)
+
+Saha vakası (2026-12-11): Ethernet eczane içi ağa (elle IP, ağ geçidi yazılı ama cihaz yok), internet Wi-Fi'den
+pilli bir mobil modemle (SuperBox Go; ağ geçidi MAC'i her açılışta rastgele). 2.1.0 bu bilgisayarda 17 denemenin
+17'sini ön kontrolde durdurdu (`COKLU_AKTIF_ARAYUZ` + `ARAYUZ_UYUSMAZ`). Karar mantığı değişmedi; yalnız iki kanıtlı
+yanlış pozitif ve mesajlar düzeltildi.
+
+**1) İkinci bağlantının sınıfı.** Test arayüzü dışındaki her fiziksel bağlantı ön kontrolde test arayüzüyle
+eşzamanlı yoklanır ve `aktif_arayuzler[]` kaydına şunlar eklenir:
+- `yoklama`: `{ag_gecidi_var, arp_deneme, arp_cevap, tcp_canli, bagli_soket, bagli_soket_kontrol}` —
+  ARP aynı sayıda (`on_kontrol_yoklama_sayisi`), TCP tek tur; `bagli_soket`: o bağlantının IP'sine (Windows'ta
+  ayrıca `IP_UNICAST_IF`, Linux'ta `SO_BINDTODEVICE`) bağlı TCP soketiyle `olcum_hedefi`'nin 443/80 portlarına
+  deneme: `ulasti` (bağlandı ya da RST) | `ulasamadi` | `denenmedi`; `bagli_soket_kontrol`: aynı deneme test
+  arayüzünden (yöntemin çalıştığının kanıtı).
+- `sinif`: `test` | `internet` | `yerel_ag`. **`yerel_ag`** yalnız şu durumda: ağ geçidi yok, YA DA (ARP en az bir kez
+  denendi ve hiç cevap yok VE TCP cevapsız VE `bagli_soket=ulasamadi` VE `bagli_soket_kontrol=ulasti`). Her
+  belirsizlikte `internet` (engel kalır). Ağ geçidi cevap veren ikinci hat (ör. aynı modeme kablo + Wi-Fi)
+  2.1.0'daki gibi `COKLU_AKTIF_ARAYUZ` üretir.
+- `internete_cikan_arayuz_sayisi` = test + `internet` sınıfındakiler; > 1 → `COKLU_AKTIF_ARAYUZ`.
+  `yerel_ag` varsa bilgi kodu `IKINCI_ARAYUZ_YEREL_AG`. (`fiziksel_arayuz_sayisi` eskisi gibi tüm fiziksel bağlantılar.)
+- İzleme sırasında: yol `yerel_ag` bağlantısına geçerse `yol_degisti`'nin yanında **`yol_yerel_aga_gecti`**
+  (`veri.yeni`); `yol_degisti.veri.yeni_sinif` eklendi. `yerel_ag` ağ geçidi 30 sn'de bir ARP ile yoklanır, cevap
+  verirse bir kez **`yerel_ag_gecidi_cevap_verdi`** (`arayuz_no, ag_gecidi, oui`). Değerlendirme sunucunundur.
+
+**2) Wi-Fi ve taşınabilir mobil modem.**
+- `on_kontrol.wifi`: `{durum, ssid, bssid, bssid_yerel_yonetimli}`; `durum`: `okundu` | `izin_yok` (Windows 11
+  24H2+ konum izni kapalı) | `servis_yok` | `bagli_degil` | `yok_destek` (Linux) | `wifi_degil` | `hata`.
+  YALNIZ test arayüzünün bağlı olduğu ağ okunur; tarama listesi yok.
+- Ağ geçidi MAC'i yerel yönetimliyse (`AG_GECIDI_RASTGELE_MAC`) SSID sınıflanır (büyük/küçük harf, boşluk, `-`, `_`
+  duyarsız "içerir"; önce telefon kalıpları): telefon → ipucu `SSID_TELEFON` + kod `TELEFON_SSID`; taşınabilir
+  modem → ipucu `SSID_TASINABILIR_MODEM` + kod `TASINABILIR_MODEM`. Rastgele MAC yoksa SSID'e bakılmaz
+  ("TurkTelekom_…", "…5G" ev modemlerinde de var).
+- Yeni parametreler (§4.1): `telefon_ssid_kaliplari`, `tasinabilir_modem_ssid_kaliplari` (dizi, ≤100, her biri ≤40
+  karakter; verilmezse exe varsayılanları — telefon: iphone, galaxy, redmi, xiaomi, poco, pixel, android, oppo,
+  realme, oneplus, honor, tecno, infinix, reeder, casper via, general mobile, nokia; taşınabilir: superboxgo,
+  superbox, turkcell, vodafone, turktelekom, ttnet, mifi, 4g, 5g, lte).
+- `bulunan_arayuz` yine `hotspot` (ölçüm profili değişmez). Yeni **`bulunan_arayuz_kaniti`**: `guclu` (bilinen
+  hotspot adresi, RNDIS, WWAN ya da SSID sınıfı) | `zayif` (yalnız rastgele MAC) | `yok`. Öneri: sunucu `zayif`
+  kanıtta (rastgele MAC'li ama sabit hatlı yönlendirici olasılığı) modem profilinin süresini korusun.
+
+**3) Mesajlar.**
+- `test_basla` / `on_kontrol_iste` yeni isteğe bağlı alan **`beklenen_etiket`**: sayfadaki seçeneğin eczacının gördüğü
+  adı (≤60 karakter; tırnak/kontrol karakteri ayıklanır). Verilmezse: ethernet → "Modem (kablo ile)",
+  wifi → "Modem (Wi-Fi ile)", hotspot → "Cep telefonu". `ARAYUZ_UYUSMAZ` mesajı bu adı kullanır ve tek eylem
+  önerir; bulunan `hotspot` ise "'Cep telefonu' seçeneğini seçin" (taşınabilir modemde güç düğmesi uyarısıyla).
+  Bu durumda `HOTSPOT_IPUCU` mesajı ayrıca verilmez.
+- `COKLU_AKTIF_ARAYUZ` mesajı bağlantıları ağ geçitleriyle sayar, internetin hangisinden geldiğini söyler, kapatma
+  yollarını (kablo / Wi-Fi / Windows Ağ Bağlantıları › ad › Devre dışı bırak, yönetici izni) verir; komut içermez.
+- **`ayni_engel_tekrari`** (`on_kontrol` içinde): aynı program oturumunda aynı durduran engel(ler) + aynı seçim üst
+  üste kaçıncı kez (durduran yoksa 0). ≥ 2 ise ilk durduran engelin mesajının başına "Önceki denemeden bu yana
+  bağlantınızda bir değişiklik görülmedi; bu adımı yapmadan yeniden denemek aynı sonucu verir." eklenir.
+- Protokol numarası değişmedi (`protokol:1`); tüm alanlar eklemedir.
 
 ### 4.4 İkinci yönlendirici ipucu (bilgi amaçlı)
 

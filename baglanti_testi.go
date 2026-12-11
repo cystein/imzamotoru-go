@@ -50,6 +50,10 @@ type btParametreler struct {
 	SonIzlemeSuresiMs        int64    `json:"son_izleme_suresi_ms"`
 	RaporYenidenDenemeSuresi int64    `json:"rapor_yeniden_deneme_suresi_ms"`
 	BoslukEsigiMs            int64    `json:"bosluk_esigi_ms"`
+	// v2.2.0: rastgele ağ geçidi MAC'i görüldüğünde Wi-Fi SSID'ini sınıflamak için kalıplar
+	// (büyük/küçük harf duyarsız "içerir"). Sunucu göndermezse exe içindeki varsayılanlar.
+	TelefonSSID          []string `json:"telefon_ssid_kaliplari"`
+	TasinabilirModemSSID []string `json:"tasinabilir_modem_ssid_kaliplari"`
 }
 
 func sinirla(v, en, cok int64) int64 {
@@ -109,6 +113,23 @@ func btParametreleriUygula(ham json.RawMessage) btParametreler {
 	if p.DurduranEngeller == nil {
 		p.DurduranEngeller = []string{}
 	}
+	kalip := func(ad string, hedef *[]string, varsayilan []string) {
+		*hedef = varsayilan
+		if v, ok := m[ad]; ok {
+			var l []string
+			if json.Unmarshal(v, &l) == nil && len(l) <= 100 {
+				temiz := []string{}
+				for _, k := range l {
+					if k != "" && len(k) <= 40 {
+						temiz = append(temiz, k)
+					}
+				}
+				*hedef = temiz
+			}
+		}
+	}
+	kalip("telefon_ssid_kaliplari", &p.TelefonSSID, varsayilanTelefonSSID)
+	kalip("tasinabilir_modem_ssid_kaliplari", &p.TasinabilirModemSSID, varsayilanTasinabilirSSID)
 	if v, ok := m["tcp_portlari"]; ok {
 		var portlar []int
 		if json.Unmarshal(v, &portlar) == nil {
@@ -270,11 +291,11 @@ var (
 type btTest struct {
 	mu sync.Mutex
 
-	ID, Nonce, BeklenenBaglanti, BeklenenArayuz, RaporHedefi, OlcumHedefi string
-	Istenen                                                               json.RawMessage
-	P                                                                     btParametreler
-	saat                                                                  *btSaat
-	simulasyon                                                            string
+	ID, Nonce, BeklenenBaglanti, BeklenenArayuz, BeklenenEtiket, RaporHedefi, OlcumHedefi string
+	Istenen                                                                               json.RawMessage
+	P                                                                                     btParametreler
+	saat                                                                                  *btSaat
+	simulasyon                                                                            string
 
 	asama     string // on_kontrol | izleme | son_izleme | rapor | bitti
 	raporTuru string // nihai | iptal | yarim
@@ -292,6 +313,7 @@ type btTest struct {
 	upnpUptime                      float64
 	upnpDisIP, upnpBaglanti         string
 	upnpBilgi                       map[string]any
+	yerelAgCevap                    map[string]bool // v2.2.0: cevap veren yerel_ag ağ geçitleri (arayüz no)
 
 	arpRLE []btYoklamaDizisi
 	tcpRLE map[int][]btYoklamaDizisi
@@ -492,6 +514,20 @@ func (t *btTest) isle(g btGozlem) []btOlay {
 	case "yol":
 		t.yolDegisti = true
 		ekle("yol_degisti", g.Veri)
+		// v2.2.0: yol, ön kontrolde "internete çıkmaz" (yerel_ag) sayılan bağlantıya geçti — sunucu değerlendirir.
+		if s, _ := g.Veri["yeni_sinif"].(string); s == "yerel_ag" {
+			ekle("yol_yerel_aga_gecti", map[string]any{"yeni": g.Veri["yeni"]})
+		}
+	case "yerel_ag":
+		// v2.2.0: yerel_ag sınıfındaki bağlantının ağ geçidi test sırasında cevap vermeye başladı (bir kez).
+		no := fmt.Sprint(g.Veri["arayuz_no"])
+		if sonuc, _ := g.Veri["arp"].(string); sonuc == "cevap" && !t.yerelAgCevap[no] {
+			if t.yerelAgCevap == nil {
+				t.yerelAgCevap = map[string]bool{}
+			}
+			t.yerelAgCevap[no] = true
+			ekle("yerel_ag_gecidi_cevap_verdi", g.Veri)
+		}
 	case "arayuz":
 		ekle("arayuz_degisti", g.Veri)
 	case "vpn":
@@ -711,6 +747,8 @@ type btYonetici struct {
 	mu               sync.Mutex
 	aktif            *btTest
 	onKontrolSuruyor bool
+	sonEngelImza     string // v2.2.0: aynı durduran engelin üst üste tekrarı
+	sonEngelTekrar   int
 	aboneler         map[btIstemci]string       // istemci → izlediği test_id
 	gozlemci         func(t *btTest) btGozlemci // nil → platform desteklemiyor
 	saatHizi         float64
@@ -781,6 +819,7 @@ type btIstek struct {
 	OlcumHedefi      string          `json:"olcum_hedefi"`
 	BeklenenBaglanti string          `json:"beklenen_baglanti"`
 	BeklenenArayuz   string          `json:"beklenen_arayuz"`
+	BeklenenEtiket   string          `json:"beklenen_etiket"`
 	RaporHedefi      string          `json:"rapor_hedefi"`
 	Parametreler     json.RawMessage `json:"parametreler"`
 }
@@ -940,7 +979,7 @@ func (y *btYonetici) testBasla(c btIstemci, m btIstek, cevap func(map[string]any
 	}
 	ctx, iptal := context.WithCancel(context.Background())
 	t := &btTest{
-		ID: m.TestID, Nonce: m.Nonce, BeklenenBaglanti: m.BeklenenBaglanti, BeklenenArayuz: m.BeklenenArayuz, RaporHedefi: m.RaporHedefi,
+		ID: m.TestID, Nonce: m.Nonce, BeklenenBaglanti: m.BeklenenBaglanti, BeklenenArayuz: m.BeklenenArayuz, BeklenenEtiket: m.BeklenenEtiket, RaporHedefi: m.RaporHedefi,
 		OlcumHedefi: m.OlcumHedefi, Istenen: m.Parametreler, P: btParametreleriUygula(m.Parametreler),
 		saat: yeniBtSaat(y.saatHizi), simulasyon: y.simulasyon, asama: "on_kontrol", raporTuru: "nihai",
 		tcpRLE: map[int][]btYoklamaDizisi{}, agHicKaybolmadi: true,
@@ -951,6 +990,24 @@ func (y *btYonetici) testBasla(c btIstemci, m btIstek, cevap func(map[string]any
 	y.mu.Unlock()
 	y.gonderici.nonceKaydet(m.Nonce)
 	go y.testiYurut(ctx, t, y.gozlemci(t), cevap)
+}
+
+// tekrarSay (v2.2.0): aynı program oturumunda aynı durduran engel(ler) + aynı seçim üst üste kaçıncı kez.
+// Durduran engel yoksa sayaç sıfırlanır ve 0 döner.
+func (y *btYonetici) tekrarSay(durduran []string, beklenen string) int {
+	y.mu.Lock()
+	defer y.mu.Unlock()
+	if len(durduran) == 0 {
+		y.sonEngelImza, y.sonEngelTekrar = "", 0
+		return 0
+	}
+	imza := engelImzasi(durduran, beklenen)
+	if imza == y.sonEngelImza {
+		y.sonEngelTekrar++
+	} else {
+		y.sonEngelImza, y.sonEngelTekrar = imza, 1
+	}
+	return y.sonEngelTekrar
 }
 
 // onKontrolIste (v2.1.0): test BAŞLATMADAN yalnız ön kontrol — sayfadaki "Yeniden kontrol" düğmesi
@@ -1006,10 +1063,13 @@ func (y *btYonetici) onKontrolIste(m btIstek, cevap func(map[string]any)) {
 			engelEkle(&ok, "IC_HATA")
 			ok.Bilgi["hata"] = err.Error()
 		}
-		onKontrolTamamla(&ok, m.BeklenenArayuz)
+		onKontrolDegerlendir(&ok, p)
+		onKontrolTamamla(&ok, m.BeklenenArayuz, m.BeklenenEtiket)
+		durduran := durduranEngeller(ok, p.DurduranEngeller)
+		tekrarUygula(&ok, durduran, y.tekrarSay(durduran, m.BeklenenArayuz))
 		cevap(map[string]any{"modul": btModul, "protokol": btProtokol, "tip": "on_kontrol_sonucu",
 			"engeller": ok.Engeller, "engel_mesajlari": ok.Bilgi["engel_mesajlari"], "on_kontrol": ok.Bilgi,
-			"durduran_engeller": durduranEngeller(ok, p.DurduranEngeller)})
+			"durduran_engeller": durduran})
 	}()
 }
 
@@ -1044,9 +1104,12 @@ func (y *btYonetici) testiYurut(ctx context.Context, t *btTest, g btGozlemci, ce
 	}
 	ok.Bilgi["olcum_zamani"] = map[string]any{"mono_ms": t.saat.ms(), "duvar": t.saat.duvar(t.saat.ms())}
 	ok.Bilgi["beklenen_baglanti"] = t.BeklenenBaglanti
-	onKontrolTamamla(&ok, t.BeklenenArayuz)
+	onKontrolDegerlendir(&ok, t.P)
+	onKontrolTamamla(&ok, t.BeklenenArayuz, t.BeklenenEtiket)
+	durduran := durduranEngeller(ok, t.P.DurduranEngeller)
+	tekrarUygula(&ok, durduran, y.tekrarSay(durduran, t.BeklenenArayuz))
 	t.onKontrol = ok
-	if durduran := durduranEngeller(ok, t.P.DurduranEngeller); len(durduran) > 0 {
+	if len(durduran) > 0 {
 		// v2.1.0: sunucunun "başlatma" dediği bir engel var — izleme başlamaz, rapor hemen gider.
 		t.raporTuru = "baslamadi"
 		t.olayEkle("test_baslamadi", map[string]any{"engeller": durduran})

@@ -192,6 +192,76 @@ func init() {
 			{170000, func(d *simDurum) []btGozlem { d.ag = true; d.uptime = 15; d.disIP = "198.51.100.55"; return agGel(d) }}}})
 }
 
+// ---------------------------------------------------------------------------
+// v2.2.0 kabul senaryoları (saha vakası 2026-12-11): S1–S6. İkinci bağlantının sınıfı gerçek gözlemcideki
+// gibi ham yoklama bulgularından ikinciArayuzSinifi ile hesaplanır; sayım/ipucu kararı motordadır.
+// ---------------------------------------------------------------------------
+
+// ikinciKayit: test arayüzü dışındaki fiziksel bağlantının aktif_arayuzler kaydı (gözlemcinin ürettiği biçim).
+func ikinciKayit(no int, ad, tur, aciklama, gw string, y btIkinciYoklama) map[string]any {
+	return map[string]any{"no": no, "ad": ad, "tur": tur, "aciklama": aciklama, "ag_gecidi": gw, "varsayilan_yol": y.AgGecidiVar,
+		"metrik": 25, "yoklama": y.harita(), "sinif": ikinciArayuzSinifi(y)}
+}
+
+// Eczane içi ağ kablosu: elle IP, ağ geçidi yazılı ama cihaz yok; o bağlantıdan hedefe ulaşılamıyor.
+var yoklamaYerelAg = btIkinciYoklama{AgGecidiVar: true, ARPDeneme: 6, ARPCevap: 0, TCPCanli: false, Baglanti: "ulasamadi", Kontrol: "ulasti"}
+
+// İnternete çıkan ikinci hat: ağ geçidi cevap veriyor.
+var yoklamaInternet = btIkinciYoklama{AgGecidiVar: true, ARPDeneme: 6, ARPCevap: 6, TCPCanli: true, Baglanti: "ulasti", Kontrol: "ulasti"}
+
+func onKontrolWifiArtiLAN(agGecidi, oui string, wifi map[string]any) btOnKontrol {
+	o := onKontrolWifi(agGecidi, oui)
+	o.Bilgi["ag_gecidi"] = map[string]any{"ipv4": agGecidi, "oui": oui, "ozel_aralik": true, "yerel_yonetimli_mac": ouiYerelYonetimli(oui)}
+	o.Bilgi["wifi"] = wifi
+	o.Bilgi["aktif_arayuzler"] = []any{
+		map[string]any{"no": 18, "ad": "Wi-Fi", "tur": "wifi", "aciklama": "TP-Link Wireless USB Adapter", "ag_gecidi": agGecidi, "varsayilan_yol": true, "metrik": 55},
+		ikinciKayit(12, "Ethernet", "ethernet", "Realtek PCIe GbE Family Controller", "192.168.0.1", yoklamaYerelAg)}
+	return o
+}
+
+func init() {
+	acik := simDurum{kart: true, ag: true}
+	adimlar := []simAdim{{10000, kartDus("medya_baglantisi_yok")}, {30000, kartGel}, {31000, agGel}}
+	ekle := func(s simSenaryo) {
+		s.baslangic, s.bitir, s.adimlar = acik, 60000, adimlar
+		simSenaryolar[s.ad] = s
+	}
+	tasinabilir := func() btOnKontrol {
+		return onKontrolWifiArtiLAN("192.168.1.1", "EE:7D:E1", map[string]any{"durum": "okundu", "ssid": "SuperBoxGo_4993",
+			"bssid": "A0:6B:4A:DF:49:93", "bssid_yerel_yonetimli": false})
+	}
+	ekle(simSenaryo{ad: "s1_lan_kablo_wifi_modem", aciklama: "Ethernet eczane içi ağa (ağ geçidi cevapsız), internet Wi-Fi'den gerçek modemle → engel yok, IKINCI_ARAYUZ_YEREL_AG",
+		onKontrol: func() btOnKontrol {
+			return onKontrolWifiArtiLAN("192.168.1.1", "A4:2B:B0", map[string]any{"durum": "okundu", "ssid": "TurkTelekom_T7A21", "bssid": "A4:2B:B0:11:22:33", "bssid_yerel_yonetimli": false})
+		}})
+	ekle(simSenaryo{ad: "s2_superboxgo", aciklama: "S1 gibi ama Wi-Fi taşınabilir mobil modeme (SuperBoxGo, rastgele ağ geçidi MAC'i) → TASINABILIR_MODEM; 'Modem' seçilirse durur, 'Cep telefonu' seçilirse başlar",
+		onKontrol: tasinabilir})
+	ekle(simSenaryo{ad: "s4_iki_internet_hatti", aciklama: "Ethernet ve Wi-Fi ikisi de internete çıkan modeme bağlı (ağ geçidi cevaplı) → COKLU_AKTIF_ARAYUZ durdurur",
+		onKontrol: func() btOnKontrol {
+			o := onKontrolKablolu("192.168.1.1", "A4:2B:B0")
+			o.Bilgi["test_arayuzu"].(map[string]any)["ad"] = "Ethernet"
+			o.Bilgi["wifi"] = map[string]any{"durum": "wifi_degil"}
+			o.Bilgi["aktif_arayuzler"] = []any{
+				map[string]any{"no": 12, "ad": "Ethernet", "tur": "ethernet", "aciklama": "Realtek PCIe GbE Family Controller", "ag_gecidi": "192.168.1.1", "varsayilan_yol": true, "metrik": 25},
+				ikinciKayit(18, "Wi-Fi", "wifi", "Intel(R) Wi-Fi 6 AX201 160MHz", "192.168.1.1", yoklamaInternet)}
+			return o
+		}})
+	ekle(simSenaryo{ad: "s5_telefon_ssid", aciklama: "Wi-Fi telefon paylaşımına ('Redmi Note 12', rastgele MAC) → TELEFON_SSID",
+		onKontrol: func() btOnKontrol {
+			o := onKontrolWifi("10.112.44.1", "6A:1F:22")
+			o.Bilgi["ag_gecidi"] = map[string]any{"ipv4": "10.112.44.1", "oui": "6A:1F:22", "ozel_aralik": true, "yerel_yonetimli_mac": true}
+			o.Bilgi["wifi"] = map[string]any{"durum": "okundu", "ssid": "Redmi Note 12", "bssid": "6A:1F:22:90:10:01", "bssid_yerel_yonetimli": true}
+			return o
+		}})
+	ekle(simSenaryo{ad: "s6_ev_superbox_kablo", aciklama: "Ev tipi sabit Superbox, Ethernet, ağ geçidi 5C:FF:A9 (üretici MAC) → sorunsuz",
+		onKontrol: func() btOnKontrol {
+			o := onKontrolKablolu("192.168.1.1", "5C:FF:A9")
+			o.Bilgi["ag_gecidi"] = map[string]any{"ipv4": "192.168.1.1", "oui": "5C:FF:A9", "ozel_aralik": true, "yerel_yonetimli_mac": false}
+			o.Bilgi["wifi"] = map[string]any{"durum": "wifi_degil"}
+			return o
+		}})
+}
+
 func simSenaryoListesi() string {
 	var adlar []string
 	for ad := range simSenaryolar {

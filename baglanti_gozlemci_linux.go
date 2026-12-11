@@ -449,6 +449,54 @@ type linuxGozlemci struct {
 	testAd string
 	gw     net.IP
 	kaynak net.IP
+	// v2.2.0: diğer fiziksel bağlantıların sınıfı (arayüz adı → "internet" | "yerel_ag") ve izlemede
+	// ağ geçidi seyrek yoklanacak yerel_ag bağlantıları.
+	sinif   map[string]string
+	yerelAg []lYerelAg
+	yy      lYoklayici
+}
+
+type lYerelAg struct {
+	a      lArayuz
+	kaynak net.IP
+	gw     net.IP
+}
+
+// ikinciYokla (v2.2.0): Windows'taki ile aynı yöntem (ARP turları + tek TCP turu + bağlı soket).
+func (g *linuxGozlemci) ikinciYokla(ctx context.Context, p btParametreler, a lArayuz, gw net.IP) (y btIkinciYoklama) {
+	y = btIkinciYoklama{AgGecidiVar: gw != nil && !gw.IsUnspecified(), Baglanti: "denenmedi"}
+	kaynak := ilkIPv4(lArayuz{IPv4: apipasiz(a.IPv4)})
+	soketC := make(chan string, 1)
+	go func() { soketC <- bagliSoketDene(ctx, kaynak, a.No, a.Ad, g.hedef, 2*time.Second) }()
+	defer func() { y.Baglanti = <-soketC }()
+	if !y.AgGecidiVar {
+		return
+	}
+	yk := lYoklayici{arpSem: make(chan struct{}, azamiEsZamanliARPLinux), arpYetki: g.y.arpYetki}
+	tcpC := make(chan bool, 1)
+	go func() {
+		canli := false
+		for _, s := range yk.tcpTuru(gw, p) {
+			canli = canli || s == "acik" || s == "reddedildi"
+		}
+		tcpC <- canli
+	}()
+	defer func() { y.TCPCanli = <-tcpC }()
+	for i := 0; i < p.OnKontrolYoklamaSayisi; i++ {
+		ar := yk.arp(a, kaynak, gw, time.Duration(p.YoklamaZamanAsimiMs)*time.Millisecond)
+		if arpDenemesiMi(ar.sonuc) {
+			y.ARPDeneme++
+		}
+		if ar.sonuc == "cevap" {
+			y.ARPCevap++
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Duration(p.YoklamaAraligiMs) * time.Millisecond):
+		}
+	}
+	return
 }
 
 func ilkIPv4(a lArayuz) net.IP {
@@ -537,16 +585,24 @@ func (g *linuxGozlemci) OnKontrol(ctx context.Context, p btParametreler, hedefSt
 
 	// Aktif arayüzler ve varsayılan yollar
 	varsayilan := map[string]int{}
+	varsayilanGW := map[string]net.IP{}
 	for _, y := range yollariOku() {
 		if y.Maske == 0 {
 			if m, ok := varsayilan[y.Arayuz]; !ok || y.Metrik < m {
 				varsayilan[y.Arayuz] = y.Metrik
+				varsayilanGW[y.Arayuz] = y.AgGecidi
 			}
 		}
 	}
 	// v2.1.0: IPv4 almış (APIPA hariç) ve bağlı TÜM fiziksel bağlantılar sayılır (Windows ile aynı kural).
 	aktifler, digerler := []any{}, []any{}
 	vpnler := []string{}
+	type ikinciIs struct {
+		a     lArayuz
+		kayit map[string]any
+		gw    net.IP
+	}
+	var ikinciler []ikinciIs
 	for _, a := range arayuzler {
 		ipler := apipasiz(a.IPv4)
 		if !(a.up() || (a.Carrier == 1 && len(ipler) > 0)) {
@@ -554,9 +610,16 @@ func (g *linuxGozlemci) OnKontrol(ctx context.Context, p btParametreler, hedefSt
 		}
 		met, vy := varsayilan[a.Ad]
 		kayit := map[string]any{"no": a.No, "ad": a.Ad, "tur": a.tur(), "aciklama": a.Ad + " (" + a.Surucu + ")", "ipv4": ipler,
-			"varsayilan_yol": vy, "metrik": met, "operstate": a.Durum}
+			"varsayilan_yol": vy, "metrik": met, "operstate": a.Durum, "ag_gecidi": ""}
+		gw := varsayilanGW[a.Ad]
+		if gw != nil && !gw.IsUnspecified() {
+			kayit["ag_gecidi"] = gw.String()
+		}
 		if fizikselTur(a.tur()) && len(ipler) > 0 {
 			aktifler = append(aktifler, kayit)
+			if !taVar || a.Ad != ta.Ad {
+				ikinciler = append(ikinciler, ikinciIs{a, kayit, gw})
+			}
 			continue
 		}
 		if a.vpnMi() && a.up() {
@@ -564,15 +627,57 @@ func (g *linuxGozlemci) OnKontrol(ctx context.Context, p btParametreler, hedefSt
 		}
 		digerler = append(digerler, kayit)
 	}
-	if len(aktifler) > 1 {
-		engel("COKLU_AKTIF_ARAYUZ")
-	}
+	// v2.2.0: sayım ve COKLU_AKTIF_ARAYUZ kararı ortak kodda (onKontrolDegerlendir).
+	g.sinif = map[string]string{}
+	g.yerelAg = nil
+	ikinciBitti := make(chan struct{})
+	go func() {
+		defer close(ikinciBitti)
+		if len(ikinciler) == 0 || !taVar {
+			return
+		}
+		kontrolC := make(chan string, 1)
+		go func() {
+			kontrolC <- bagliSoketDene(ctx, ilkIPv4(lArayuz{IPv4: apipasiz(ta.IPv4)}), ta.No, ta.Ad, g.hedef, 2*time.Second)
+		}()
+		var kontrolOnce sync.Once
+		kontrol := ""
+		kontrolBekle := func() string {
+			kontrolOnce.Do(func() { kontrol = <-kontrolC })
+			return kontrol
+		}
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		for _, is := range ikinciler {
+			wg.Add(1)
+			go func(is ikinciIs) {
+				defer wg.Done()
+				y := g.ikinciYokla(ctx, p, is.a, is.gw)
+				y.Kontrol = kontrolBekle()
+				s := ikinciArayuzSinifi(y)
+				mu.Lock()
+				defer mu.Unlock()
+				is.kayit["yoklama"], is.kayit["sinif"] = y.harita(), s
+				g.sinif[is.a.Ad] = s
+				if s == "yerel_ag" && is.gw != nil && !is.gw.IsUnspecified() {
+					g.yerelAg = append(g.yerelAg, lYerelAg{is.a, ilkIPv4(lArayuz{IPv4: apipasiz(is.a.IPv4)}), is.gw})
+				}
+			}(is)
+		}
+		wg.Wait()
+	}()
+	defer func() { <-ikinciBitti }()
 	o.Bilgi["fiziksel_arayuz_sayisi"] = len(aktifler)
 	o.Bilgi["diger_arayuzler"] = digerler
 	if len(vpnler) > 0 {
 		engel("VPN_ARAYUZU_VAR")
 	}
 	o.Bilgi["aktif_arayuzler"] = aktifler
+	if taVar && ta.tur() == "wifi" {
+		o.Bilgi["wifi"] = map[string]any{"durum": "yok_destek"} // Linux'ta SSID okunmuyor
+	} else {
+		o.Bilgi["wifi"] = map[string]any{"durum": "wifi_degil"}
+	}
 	o.Bilgi["vpn"] = map[string]any{"var": len(vpnler) > 0, "varsayilan_yol_vpn": taVar && ta.vpnMi(), "arayuzler": vpnler}
 
 	ipuclari := []string{}
@@ -705,6 +810,13 @@ func (g *linuxGozlemci) Izle(ctx context.Context, p btParametreler, cikis chan<-
 	onceki, _ := arayuzleriOkuLinux()
 	oncekiYol, _ := enIyiYolLinux(g.hedef)
 	sonuclar := make(chan btGozlem, 16)
+	var yerelC <-chan time.Time
+	if len(g.yerelAg) > 0 {
+		g.yy = lYoklayici{arpSem: make(chan struct{}, azamiEsZamanliARPLinux), arpYetki: g.y.arpYetki}
+		yerelT := time.NewTicker(30 * time.Second)
+		defer yerelT.Stop()
+		yerelC = yerelT.C
+	}
 	yoklamaT := time.NewTicker(time.Duration(p.YoklamaAraligiMs) * time.Millisecond)
 	defer yoklamaT.Stop()
 	var upnpC <-chan time.Time
@@ -781,7 +893,7 @@ func (g *linuxGozlemci) Izle(ctx context.Context, p btParametreler, cikis chan<-
 			if !yolla(btGozlem{Tur: "yol", Veri: map[string]any{
 				"onceki":            map[string]any{"arayuz": oncekiYol.Arayuz, "arayuz_no": eA.No, "tur": eA.tur(), "ag_gecidi": fmt.Sprint(oncekiYol.AgGecidi)},
 				"yeni":              map[string]any{"arayuz": y.Arayuz, "arayuz_no": yA.No, "tur": yA.tur(), "ag_gecidi": y.AgGecidi.String()},
-				"ag_gecidi_degisti": !y.AgGecidi.Equal(oncekiYol.AgGecidi)}}) {
+				"ag_gecidi_degisti": !y.AgGecidi.Equal(oncekiYol.AgGecidi), "yeni_sinif": g.sinif[y.Arayuz]}}) {
 				return false
 			}
 			oncekiYol = y
@@ -833,6 +945,19 @@ func (g *linuxGozlemci) Izle(ctx context.Context, p btParametreler, cikis chan<-
 				case <-ctx.Done():
 				}
 			}()
+		case <-yerelC:
+			for _, ya := range g.yerelAg {
+				go func(ya lYerelAg) {
+					a := g.yy.arp(ya.a, ya.kaynak, ya.gw, time.Second)
+					if a.sonuc != "cevap" {
+						return
+					}
+					select {
+					case sonuclar <- btGozlem{Tur: "yerel_ag", Veri: map[string]any{"arayuz_no": ya.a.No, "ag_gecidi": ya.gw.String(), "arp": a.sonuc, "oui": a.oui}}:
+					case <-ctx.Done():
+					}
+				}(ya)
+			}
 		case <-upnpC:
 			uc, iptal := context.WithTimeout(ctx, 2*time.Second)
 			v, err := g.upnp.oku(uc)
